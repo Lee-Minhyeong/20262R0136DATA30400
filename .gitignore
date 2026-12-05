@@ -1,0 +1,9 @@
+/catalog.json
+/train_gold.json
+/test_queries.json
+/category_taxonomy.txt
+/*_final.csv
+*.tmp
+__pycache__/
+.ipynb_checkpoints/
+.vscode/
