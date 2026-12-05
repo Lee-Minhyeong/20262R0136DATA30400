@@ -7,3 +7,7 @@
 __pycache__/
 .ipynb_checkpoints/
 .vscode/
+/validation_outputs/
+/dense_submission/
+/ltr_checkpoints/
+/ltr_submission/
