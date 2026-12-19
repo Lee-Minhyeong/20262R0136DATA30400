@@ -6,7 +6,13 @@ Final submission: `2022320078_final.csv`, Kaggle public Recall@10 **0.79715**.
 ## Reproduce the final submission
 
 1. Put the provided data in the repository root: `catalog.json`, `train_gold.json`, `test_queries.json`, `category_taxonomy.txt`.
-2. Download `artifacts.zip` from Google Drive (TODO: link) and unzip it into the repository root, so that `artifacts/*.jsonl` exists.
+2. Download [`artifacts.zip`](https://drive.google.com/file/d/1vHHixMsrOeDk8GUESle8Gzr48Q8YT9sv/view?usp=sharing) (153 MB) from Google Drive and unzip it into `artifacts/`, so that `artifacts/*.jsonl` exists:
+
+```bash
+pip install gdown
+gdown 1vHHixMsrOeDk8GUESle8Gzr48Q8YT9sv -O artifacts.zip
+unzip artifacts.zip -d artifacts
+```
 3. Run
 
 ```bash
@@ -15,7 +21,7 @@ bash run.sh
 
 This uses only the CPU (about 2-3 hours on 4 cores) and writes `2022320078_final.csv`, byte-identical to the submitted file.
 `artifacts/` holds the first-stage rankings and cross-encoder scores produced by the trained models (18 files, listed below).
-To regenerate them from the checkpoints as well, download `checkpoints.zip` (TODO: link) and run `bash run.sh --full` on a CUDA GPU (about 15 hours on one NVIDIA L4, or about 8 hours on an A100).
+To regenerate them from trained checkpoints instead, train the checkpoints with the commands below (placed in `checkpoints/` with the names used in `run.sh`) and run `bash run.sh --full` on a CUDA GPU (about 15 hours on one NVIDIA L4, or about 8 hours on an A100).
 
 All random seeds are fixed to 42 (`random`, `numpy`, `torch`, `torch.cuda`); LightGBM runs with `deterministic=True` and fixed seeds.
 
