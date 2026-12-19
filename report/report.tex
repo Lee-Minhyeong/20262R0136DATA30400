@@ -123,37 +123,48 @@ Table~\ref{tab:main} lists the Kaggle public Recall@10 of the main milestones; T
 
 \begin{table}[t]
 \centering\small
+\setlength{\tabcolsep}{4pt}
 \begin{tabular}{lcc}
 \toprule
-Component (validation, 2{,}000 instances) & R@10 & Kaggle \\
+Component (validation, 2{,}000 instances) & Val R@10 & Kaggle \\
 \midrule
 Weighted RRF, top of the fused list & 0.536 & -- \\
-Cross-encoder alone: ELECTRA-base stage 1 / 2\textsuperscript{b} / 3 / 4 & 0.633 / 0.640 / 0.649 / 0.662 & -- \\
-Cross-encoder alone: RoBERTa-base (2 epochs) / ELECTRA-large (epoch 1 / 2 / 3 / 4) & 0.648 / 0.706 / 0.714 / \textbf{0.717} / 0.709 & -- \\
-LambdaMART (default size) with ELECTRA-base v4 & 0.685 & -- \\
-LambdaMART (regularised, 5 seeds) with ELECTRA-base v4 & 0.703 & -- \\
-LambdaMART (regularised) with ELECTRA-large epoch 1 / 2 / 3 / 4 & 0.730 / \textbf{0.738} / 0.737 / 0.737 & -- \\
+CE alone: ELECTRA-base, stage 1 / 2\textsuperscript{b} & 0.633 / 0.640 & -- \\
+CE alone: ELECTRA-base, stage 3 / 4 & 0.649 / 0.662 & -- \\
+CE alone: RoBERTa-base (2 epochs) & 0.648 & -- \\
+CE alone: ELECTRA-large, epoch 1 / 2 & 0.706 / 0.714 & -- \\
+CE alone: ELECTRA-large, epoch 3 / 4 & \textbf{0.717} / 0.709 & -- \\
+LambdaMART (default size), ELECTRA-base v4 & 0.685 & -- \\
+LambdaMART (regularised, 5 seeds), ELECTRA-base v4 & 0.703 & -- \\
+LambdaMART (regularised), ELECTRA-large ep.\ 1 / 2 & 0.730 / \textbf{0.738} & -- \\
+LambdaMART (regularised), ELECTRA-large ep.\ 3 / 4 & 0.737 / 0.737 & -- \\
 \midrule
 Ensemble of 4 base rankers + dense (0.2) & 0.706 & 0.76704 \\
-\quad + ELECTRA-large ranker 0.5 / 0.7 & 0.723 / 0.726 & 0.78517 / 0.78910 \\
-\quad + ELECTRA-large ranker 0.7, no dense & 0.731 & 0.78759 \\
-\quad ELECTRA-large epoch 2 ranker 0.7 (replacing epoch 1) & 0.731 & 0.79051 \\
-\quad ELECTRA-large epoch 1 0.35 + epoch 2 0.35 & 0.732 & 0.79333 \\
-\quad ELECTRA-large epochs 1, 2, 4 (0.35 each) & \textbf{0.741} & 0.79705 \\
-\quad epochs 1, 2, 4 with epoch 4 at 0.2 / epochs 2, 4 only & 0.737 / 0.739 & 0.79625 / 0.79484 \\
-\quad epochs 1--4 (epoch 3 included, 0.35 each) & 0.740 & -- \\
+\quad + ELECTRA-large ep.\ 1 ranker 0.5 / 0.7 & 0.723 / 0.726 & 0.78517 / 0.78910 \\
+\quad + ELECTRA-large ep.\ 1 ranker 0.7, no dense & 0.731 & 0.78759 \\
+\quad ep.\ 2 ranker 0.7 instead of ep.\ 1 & 0.731 & 0.79051 \\
+\quad ep.\ 1 + ep.\ 2 (0.35 each) & 0.732 & 0.79333 \\
+\quad ep.\ 1 + 2 + 4 (0.35 each) & \textbf{0.741} & 0.79705 \\
+\quad ep.\ 1 + 2 + 4 with ep.\ 4 at 0.2 & 0.737 & 0.79625 \\
+\quad ep.\ 2 + 4 only (0.35 each) & 0.739 & 0.79484 \\
+\quad ep.\ 1--4 (0.35 each) & 0.740 & -- \\
 \midrule
-Twin search, split-review proxy\textsuperscript{a}: raw / hubness-corrected & 0.419 / 0.440 & -- \\
-Twin correction strength $\alpha$ = 0.3 / 0.5 / 0.7 / 1.0 / 1.5 / 2.0 & -- & .7634 / .7648 / .7658 / \textbf{.7670} / .7648 / .7541 \\
-Twin weight (final fusion): 0.4/2.0, 0.5/2.5, 0.4/3.0, 0.6/3.0; large rankers at 0.5 & -- & .79705 / \textbf{.79715} / .79705 / lower; .79353 \\
+Twin search, split-review proxy\textsuperscript{a}: raw / corrected & 0.419 / 0.440 & -- \\
+Twin correction $\alpha$ = 0.3 / 0.5 / 0.7 & -- & .7634 / .7648 / .7658 \\
+Twin correction $\alpha$ = 1.0 / 1.5 / 2.0 & -- & \textbf{.7670} / .7648 / .7541 \\
+Twin weight (normal / high) 0.4 / 2.0 & -- & 0.79705 \\
+Twin weight 0.5 / 2.5 (final) & -- & \textbf{0.79715} \\
+Twin weight 0.4 / 3.0 & -- & 0.79705 \\
+Large rankers raised to 0.5 each (less twin) & -- & 0.79353 \\
 \midrule
 \multicolumn{3}{l}{\emph{Negative results}} \\
-Down-weighting training products ($\times$0.9 / $\times$1.1 / strong penalty) & -- & 0.7517 / 0.7470 / 0.4802 \\
+Down-weighting training products $\times$0.9 / $\times$1.1 & -- & 0.7517 / 0.7470 \\
+Strong penalty on training products & -- & 0.4802 \\
 BERT-based twin matching instead of TF-IDF & -- & 0.639 \\
 Cross-encoder trained to match reviews to reviews & 0.441\textsuperscript{a} & 0.702 \\
 \bottomrule
 \end{tabular}
-\caption{Validation R@10 (5-fold out-of-fold for LambdaMART) and Kaggle public R@10 of related submissions. Kaggle submissions in the ensemble rows include hubness-corrected twins. \textsuperscript{a}Proxy: two reviews of a training instance must retrieve the other three among 20{,}000 instances. \textsuperscript{b}Stages 1--2 on the earlier top-100 candidates, stages 3--4 and the other cross-encoders on the final top-200 candidates.}
+\caption{CE = cross-encoder, ep.\ = epoch. Validation R@10 (5-fold out-of-fold for LambdaMART) and Kaggle public R@10 of related submissions. Kaggle submissions in the ensemble rows include hubness-corrected twins. \textsuperscript{a}Proxy: two reviews of a training instance must retrieve the other three among 20{,}000 instances. \textsuperscript{b}Stages 1--2 on the earlier top-100 candidates, stages 3--4 and the other cross-encoders on the final top-200 candidates.}
 \label{tab:ablation}
 \end{table}
 
