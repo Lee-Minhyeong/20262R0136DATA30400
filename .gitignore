@@ -7,7 +7,18 @@
 __pycache__/
 .ipynb_checkpoints/
 .vscode/
-/validation_outputs/
 /dense_submission/
 /ltr_checkpoints/
 /ltr_submission/
+# large intermediate files and checkpoints live on Google Drive (see README)
+/artifacts/
+/checkpoints/
+/outputs/
+*.npz
+# keep only the validation split and the first-stage validation rankings used by run.sh
+/validation_outputs/*
+!/validation_outputs/validation_query_ids.json
+!/validation_outputs/bert_idf_best/
+/validation_outputs/bert_idf_best/*
+!/validation_outputs/bert_idf_best/dense_top200.jsonl
+!/validation_outputs/bert_idf_best/bm25_top200.jsonl
