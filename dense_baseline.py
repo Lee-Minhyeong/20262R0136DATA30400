@@ -18,11 +18,21 @@ MAX_INPUT_TOKENS = 512
 FIELDS = ("title", "store", "features", "description")
 
 
-def review_text(query):
+def review_texts(query):
     reviews = query["reviews"]
     if len(reviews) != 5:
         raise ValueError("Each query must contain exactly five reviews")
-    return "\n".join(review["text"] for review in reviews)
+    return [review["text"] for review in reviews]
+
+
+def review_text(query):
+    return "\n".join(review_texts(query))
+
+
+def aggregate_reviews(vectors):
+    import torch
+
+    return torch.nn.functional.normalize(vectors.reshape(-1, 5, vectors.shape[-1]).mean(dim=1), dim=1)
 
 
 def product_text(item):
@@ -91,11 +101,14 @@ def catalog_vectors(catalog_path, catalog, encode_batch, model, device, batch_si
     return vectors.to(device)
 
 
-def search(queries, item_ids, vectors, encode_batch, batch_size, top_k):
+def search(queries, item_ids, vectors, encode_batch, batch_size, top_k, review_mode="concat"):
     for start in range(0, len(queries), batch_size):
         batch = queries[start:start + batch_size]
-        texts = [review_text(query) for query in batch]
-        embeddings = encode_batch(texts)
+        if review_mode == "separate":
+            texts = [text for query in batch for text in review_texts(query)]
+            embeddings = aggregate_reviews(encode_batch(texts))
+        else:
+            embeddings = encode_batch([review_text(query) for query in batch])
         indexes = (embeddings @ vectors.T).topk(top_k, dim=1).indices.cpu().tolist()
         for row in indexes:
             yield [item_ids[index] for index in row]
@@ -113,7 +126,7 @@ def main(args):
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable. Select the SageMaker PyTorch kernel.")
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    split_path = args.output_dir / "validation_query_ids.json"
+    split_path = args.split or args.output_dir / "validation_query_ids.json"
     if args.checkpoint is not None and args.mode != "test" and not split_path.is_file():
         raise FileNotFoundError(f"Copy the fixed BM25 validation manifest to {split_path}")
     catalog_path = args.data_dir / "catalog.json"
@@ -142,37 +155,77 @@ def main(args):
     vectors = catalog_vectors(catalog_path, catalog, encode_batch, model, device,
                               args.batch_size, args.output_dir, args.checkpoint)
     print(f"Catalog setup: {time.perf_counter() - start:.1f} seconds", flush=True)
-    retrieve = partial(search, queries, item_ids, vectors, encode_batch, args.batch_size)
+    query_batch_size = max(1, args.batch_size // 5) if args.review_mode == "separate" else args.batch_size
+    retrieve = partial(search, queries, item_ids, vectors, encode_batch, query_batch_size,
+                       review_mode=args.review_mode)
     if args.mode == "test":
+        if args.test_top50 is not None:
+            from generate_rrf_submission import write_rankings
+
+            write_rankings(args.test_top50, queries, retrieve(50))
+            return
         predictions = dict(zip((q["query_id"] for q in queries), retrieve(TOP_K)))
         write_submission(queries, item_ids, lambda q: predictions[q["query_id"]], args.submission)
         return
 
-    start = time.perf_counter()
-    hits_at_10 = hits_at_50 = 0
+    cutoffs = (10, 50, 100, 200) if args.deep_recall else (10, 50)
+    depth = cutoffs[-1]
+    hits = dict.fromkeys(cutoffs, 0)
     prefix = "dense" if args.checkpoint is None else f"ltr_{args.checkpoint.name}"
-    candidates_path = args.output_dir / f"{prefix}_{args.mode}_top50.jsonl"
-    with candidates_path.open("w", encoding="utf-8") as handle:
-        for query, ranked in zip(queries, retrieve(50)):
-            hits_at_10 += query["item_id"] in ranked[:10]
-            hits_at_50 += query["item_id"] in ranked
-            handle.write(json.dumps({"query_id": query["query_id"], "item_ids": ranked}) + "\n")
-    search_seconds = time.perf_counter() - start
+    if args.review_mode == "separate":
+        if args.checkpoint is not None:
+            prefix += f"_{file_digest(args.checkpoint / 'model.safetensors')}"
+        prefix += "_separate"
+    if args.deep_recall:
+        prefix += "_deep"
     token_ids = tokenizer([review_text(query) for query in queries],
                           truncation=False, verbose=False)["input_ids"]
+    concat_over_limit = [len(tokens) > MAX_INPUT_TOKENS for tokens in token_ids]
+    groups = {
+        "concat_over_limit": {"queries": 0, "hits_at_10": 0},
+        "concat_within_limit": {"queries": 0, "hits_at_10": 0},
+    }
+    start = time.perf_counter()
+    candidates_path = args.output_dir / f"{prefix}_{args.mode}_top{depth}.jsonl"
+    with candidates_path.open("w", encoding="utf-8") as handle:
+        for query, ranked, over_limit in zip(queries, retrieve(depth), concat_over_limit):
+            target = query["item_id"]
+            rank = ranked.index(target) + 1 if target in ranked else depth + 1
+            for cutoff in cutoffs:
+                hits[cutoff] += rank <= cutoff
+            group = groups["concat_over_limit" if over_limit else "concat_within_limit"]
+            group["queries"] += 1
+            group["hits_at_10"] += rank <= TOP_K
+            handle.write(json.dumps({"query_id": query["query_id"], "item_ids": ranked}) + "\n")
+    search_seconds = time.perf_counter() - start
+    for group in groups.values():
+        group["recall_at_10"] = group["hits_at_10"] / group["queries"] if group["queries"] else None
+    if args.review_mode == "separate":
+        review_ids = tokenizer([text for query in queries for text in review_texts(query)],
+                               truncation=False, verbose=False)["input_ids"]
+        actual_over_limit = sum(
+            any(len(ids) > MAX_INPUT_TOKENS for ids in review_ids[start:start + 5])
+            for start in range(0, len(review_ids), 5)
+        )
+    else:
+        actual_over_limit = sum(concat_over_limit)
     metrics = {
         "model": MODEL,
         "checkpoint": str(args.checkpoint) if args.checkpoint is not None else None,
         "model_revision": getattr(model.config, "_commit_hash", None),
         "pooling": "attention_masked_mean",
+        "review_mode": args.review_mode,
         "similarity": "cosine",
         "queries": len(queries),
-        "recall_at_10": hits_at_10 / len(queries),
-        "recall_at_50": hits_at_50 / len(queries),
+        **{f"recall_at_{cutoff}": hits[cutoff] / len(queries) for cutoff in cutoffs},
         "search_seconds": round(search_seconds, 2),
         "max_input_tokens": MAX_INPUT_TOKENS,
-        "queries_over_token_limit": sum(len(tokens) > MAX_INPUT_TOKENS for tokens in token_ids),
+        "queries_over_token_limit": actual_over_limit,
+        "recall_by_concat_length": groups,
     }
+    if args.deep_recall:
+        metrics["new_hits_at_ranks_51_to_100"] = hits[100] - hits[50]
+        metrics["new_hits_at_ranks_101_to_200"] = hits[200] - hits[100]
     if device.type == "cuda":
         metrics["peak_gpu_allocated_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
     result = json.dumps(metrics, indent=2)
@@ -186,14 +239,24 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=("pilot", "validation", "test"))
     parser.add_argument("--data-dir", type=Path, default=directory)
     parser.add_argument("--output-dir", type=Path, default=directory / "validation_outputs")
+    parser.add_argument("--split", type=Path, help="Fixed validation query manifest")
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--review-mode", choices=("concat", "separate"), default="concat")
     parser.add_argument("--submission", type=Path)
+    parser.add_argument("--test-top50", type=Path, help="Write test candidates as JSONL instead of CSV")
+    parser.add_argument("--deep-recall", action="store_true", help="Also measure Recall@100 and Recall@200")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--batch-size", type=int, default=32)
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error("--batch-size must be positive")
+    if args.test_top50 is not None and args.mode != "test":
+        parser.error("--test-top50 requires test mode")
+    if args.deep_recall and args.mode == "test":
+        parser.error("--deep-recall requires labeled evaluation queries")
     if args.submission is None:
         folder = "ltr_submission" if args.checkpoint is not None else "dense_submission"
+        if args.review_mode == "separate":
+            folder = Path(folder) / "separate"
         args.submission = directory / folder / "2022320078_final.csv"
     main(args)
