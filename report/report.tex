@@ -1,0 +1,178 @@
+% DATA304 Final Project report draft.
+% Paste the body (from \section{Introduction} on) into the course Overleaf template if it has its own preamble.
+% Items marked [TODO] need your input.
+\documentclass[10pt]{article}
+\usepackage[margin=2cm]{geometry}
+\usepackage{booktabs,multirow,graphicx,amsmath,xcolor,hyperref}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit}
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+\title{Which Product Are These Reviews About?\\[2pt]\large A Multi-Stage Retrieve-and-Rerank Pipeline for Review-to-Product Matching}
+\author{\todo{Name, Student ID 2022320078} \\ DATA304 Big Data Analysis, Fall 2026}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Given five reviews of an unidentified product, we must rank 10 candidates out of a 50{,}000-item catalog. We build a three-part pipeline: (i) first-stage retrieval that fuses BM25 with a BERT bi-encoder trained on IDF-weighted review pooling and hard negatives, (ii) second-stage reranking with listwise-trained cross-encoders (ELECTRA-base and ELECTRA-large) whose scores feed LambdaMART rankers trained on held-out queries, and (iii) review-to-review matching against the 20{,}000 labelled training instances with a hubness correction. The final system reaches Recall@10 = \textbf{0.79715} on the public Kaggle leaderboard, up from 0.19780 for BM25 and 0.60076 for BM25 + dense + LambdaMART. The largest single gains came from the cross-encoder (+0.08), review-to-review matching (+0.04), a stronger cross-encoder backbone (+0.030) and regularising LambdaMART (+0.008).
+\end{abstract}
+
+%=====================================================================
+\section{Introduction}
+Each instance consists of five reviews $R_j=(r_{j1},\dots,r_{j5})$ of one product; the task is to return 10 distinct product IDs from the catalog $\mathcal{C}$ (title, store, features, description). Reviews rarely name the product: they describe use (``I use this with my Cricut''), defects or appearance, while catalog text is written by sellers. The problem is therefore a vocabulary-mismatch retrieval problem with a very large candidate space, which we attack with a retrieve-then-rerank design. Two properties of the data shaped our design. First, almost half of the test answers appear to be products that are also answers of training instances (\S\ref{sec:twin}); validation instances, in contrast, never share products with training instances, so some decisions could only be judged on Kaggle. Second, every training product appears in exactly one training instance.
+
+We hold out 2{,}000 of the 20{,}000 training instances as a fixed validation split; all neural models are trained on the remaining 18{,}000, and the LambdaMART rankers are trained on the 2{,}000 held-out instances so that their cross-encoder features are never computed on data the cross-encoders were trained on.
+
+%=====================================================================
+\section{Model and Prediction Method}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=4mm and 6mm, font=\footnotesize,
+  box/.style={draw, rounded corners, align=center, minimum height=8mm, inner sep=3pt},
+  st1/.style={box, fill=blue!7}, st2/.style={box, fill=green!8}, st3/.style={box, fill=orange!10},
+  arr/.style={-{Stealth[length=2mm]}, thick}]
+\node[box] (rev) {5 reviews\\(query)};
+\node[box, right=4.2cm of rev] (cat) {Catalog, 50{,}000 items\\title / store / features / description};
+\node[st1, below=8mm of rev, xshift=-6mm] (bm) {BM25};
+\node[st1, right=of bm] (dn) {Dense bi-encoder\\BERT, IDF review pooling,\\hard-negative training};
+\node[st1, right=of dn] (rrf) {Weighted RRF\\$k{=}15$, dense:BM25 $=1.75{:}1$\\$\rightarrow$ top-200 candidates};
+\node[st2, below=8mm of dn, xshift=8mm] (ce) {Cross-encoders (listwise)\\ELECTRA-base $\times$4 stages,\ ELECTRA-large (epochs 1, 2, 4)};
+\node[st2, right=of ce] (lm) {LambdaMART $\times$5\\23 lexical / dense / category\\features + 3 CE features};
+\node[st3, left=of ce, xshift=-2mm] (tw) {Review-to-review twins\\TF-IDF vs.\ 20k training instances,\\hubness-corrected};
+\node[box, fill=gray!10, below=8mm of lm, xshift=-25mm] (fu) {Weighted RRF fusion: large rankers 3$\times$0.35, base rankers 0.3 (1:1:2:2),\\hard-negative dense 0.2, twins 0.5 (2.5 if similarity $\ge 0.396$)};
+\node[box, below=of fu] (out) {Top-10 product IDs};
+\draw[arr] (rev) -- (bm); \draw[arr] (rev) -- (dn); \draw[arr] (cat) -- (dn); \draw[arr] (cat.south west) -- (bm);
+\draw[arr] (bm.south) to[bend right=15] (rrf.south west); \draw[arr] (dn) -- (rrf);
+\draw[arr] (rrf.south) -- (lm.north); \draw[arr] (rrf.south) -- (ce.north);
+\draw[arr] (ce) -- (lm); \draw[arr] (rev.west) to[bend right=40] (tw.west);
+\draw[arr] (lm) -- (fu); \draw[arr] (tw) -- (fu); \draw[arr] (dn.south) to[bend right=10] (fu.north west);
+\draw[arr] (fu) -- (out);
+\end{tikzpicture}
+\caption{Final framework. Blue: first-stage retrieval; green: reranking; orange: review-to-review matching.}
+\label{fig:framework}
+\end{figure}
+
+\paragraph{Stage 1: candidate generation.}
+\emph{BM25} indexes the concatenation of title, store, features and description; the query is the concatenation of the five reviews.
+\emph{Dense retrieval} uses a \texttt{bert-base-uncased} bi-encoder. Products are encoded from the same four fields. Each review is encoded separately and the five review vectors are pooled with weights $\mathrm{softmax}(\bar s_i/T)$, where $\bar s_i$ is the mean IDF weight of the words in review $i$ (IDF fitted on training reviews), so that specific reviews (``fits my Cricut mat'') count more than generic ones (``Five stars'').
+The two rankings are combined with weighted reciprocal rank fusion, $s(d)=\sum_m w_m/(k+\mathrm{rank}_m(d))$ with $k=15$ and $w_\text{dense}{:}w_\text{BM25}=1.75{:}1$, chosen on validation. The top-200 fused candidates contain the answer for 89.9\% of validation queries (top-100 with the earlier dense model: 85.1\%).
+
+\paragraph{Stage 2: reranking.}
+A \emph{cross-encoder} reads \texttt{[CLS] product [SEP] r$_1$ [SEP] \dots{} r$_5$ [SEP]} (384 tokens: 128 for the product, the rest shared among the five reviews so that short reviews keep all their tokens) and outputs one relevance score. Its scores are not used alone: together with 23 cheap features they form the input of \emph{LambdaMART} (LightGBM, \texttt{lambdarank}). The 23 features are the fused, dense and BM25 ranks (raw and log), field-level BM25 (full text, title, per-review max and mean), title-term coverage and the number of reviews that mention a title term, store-name and model-number matches, and agreement between the predicted category distribution of the reviews and the product's category (three levels of the taxonomy; linear classifiers on review TF-IDF trained on the training instances, out-of-fold for training products). The cross-encoder contributes its score, the gap to the best score in the list and the log of its rank.
+We train five rankers that differ only in the candidate set or cross-encoder (Table~\ref{tab:ablation}) and fuse their rankings.
+
+\paragraph{Review-to-review matching (``twins'').}\label{sec:twin}
+Because training products can be the answer of test instances, a test instance whose reviews are close to those of a training instance likely describes the same product. We compute the cosine similarity between the concatenated reviews of each test instance and each of the 20{,}000 training instances (average of a word-level and a character 3--5-gram TF-IDF model) and return the products of the 50 most similar training instances. Some training instances are ``hubs'' that are moderately similar to everything (generic praise, common product types); they were the top match of up to 25 test instances. We therefore subtract, for each training instance $b$, its mean similarity to its 10 nearest \emph{other training} instances: $\tilde s(q,b)=s(q,b)-\alpha\, h_b$ with $\alpha=1$ (CSLS-style correction). $h_b$ is computed on training data only, so no information is shared between test instances.
+
+\paragraph{Final fusion.}
+All lists are fused with weighted RRF ($k=15$): the three ELECTRA-large rankers (epoch 1, 2 and 4 checkpoints, 0.35 each), the four ELECTRA-base rankers (0.3 in total, 1:1:2:2), the hard-negative dense ranking (0.2), and the twin list (0.5, raised to 2.5 when the raw twin similarity exceeds 0.396, a high quantile of the best-twin similarity of validation queries, whose answers are never training products, so that only near-duplicates get the high weight).
+
+%=====================================================================
+\section{Training Process}
+
+\paragraph{Data preparation.} Product text is the concatenation of title, store, features and description (empty fields skipped). Reviews keep their title and body; HTML line breaks are left as text. All five reviews are always used: pooled in the bi-encoder, concatenated with a per-review budget in the cross-encoder, concatenated in BM25 and the twin search.
+
+\paragraph{Dense bi-encoder.} Listwise softmax (temperature 0.05) of each query against all products in the batch (in-batch negatives), then two further epochs with mined hard negatives: each query adds 4 negatives sampled from the current model's top-30, and every query is scored against all positives and negatives of the step (batch of 8 queries, learning rate $10^{-5}$). Hard negatives raise dense validation R@10 from 0.484 to 0.540 and R@100 to 0.859 after one epoch; the second epoch lowers validation R@10 (0.540$\rightarrow$0.521) but improves the Kaggle score (0.60147$\rightarrow$0.60690), the first sign that training-side gains are invisible on validation.
+
+\paragraph{Cross-encoders.} Each training query is paired with its product and 15 hard negatives from the dense top-100 (half from the top-10, half from ranks 10--100), and the model is trained with a listwise softmax cross-entropy over the 16 candidates. ELECTRA-base was trained in four one-epoch stages (learning rate $2\cdot10^{-5}$, then lower), the last two with negatives re-mined by the hard-negative dense model, which matches the candidates the cross-encoder must rank at test time; this re-mining alone raised the cross-encoder's validation R@10 from 0.633 to 0.649. ELECTRA-large (2 queries per step) did not train at learning rate $10^{-5}$ (loss stuck at $\ln 16$) but did at $5\cdot10^{-6}$; we trained it for four epochs on Google Colab (A100) with a decaying learning rate ($5,5,3,2\cdot10^{-6}$). Single-model validation R@10 peaks at epoch 3 (0.717) and drops at epoch 4 (0.709), yet rankers from different epochs are complementary: fusing epochs 1, 2 and 4 beats any single epoch, so we keep these three checkpoints (epoch 3 was not scored on the test set for lack of GPU time; adding it did not help on validation). We also tried RoBERTa-base (single model R@10 0.648 but no gain inside the ensemble) and DeBERTa-v3-base (bf16 overflow, loss became NaN).
+
+\paragraph{LambdaMART.} Trained on the 2{,}000 validation instances (labels: 1 for the answer, 0 otherwise). Hyper-parameters were chosen by 5-fold grouped cross-validation. A key finding was that the default-sized model (31 leaves, 300 rounds) overfits 2{,}000 queries: with 7 leaves, 150 rounds and the average of 5 seeds, the cross-validated R@10 of the strongest base ranker rose from 0.685 to 0.703, and Kaggle from 0.75224 to 0.76049. Because seed-to-seed variation alone is $\pm0.005$, all comparisons use 5-seed averages.
+
+\paragraph{Reproducibility.} Seeds are fixed to 42 for Python, NumPy and PyTorch; LightGBM runs in deterministic mode with fixed seeds. The repository regenerates the submitted file byte-for-byte from the saved cross-encoder scores (\texttt{run.sh}).
+
+%=====================================================================
+\section{Experimental Results}
+
+Table~\ref{tab:main} lists the Kaggle public Recall@10 of the main milestones; Table~\ref{tab:ablation} gives validation results (2{,}000 held-out instances) for the reranking components.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{llc}
+\toprule
+& Method & Kaggle R@10 \\
+\midrule
+\multirow{3}{*}{Baselines} & BM25 (all fields) & 0.19780 \\
+& Dense retrieval, pretrained BERT, no fine-tuning & 0.02427 \\
+& Dense retrieval, BERT fine-tuned with listwise LTR loss & 0.46046 \\
+\midrule
+\multirow{2}{*}{Stage 1} & BM25 + fine-tuned dense, RRF & 0.46641 \\
+& BM25 + BERT-IDF dense, weighted RRF & 0.52059 \\
+\midrule
+\multirow{4}{*}{Stage 2} & + LambdaMART (23 features) & 0.60076 \\
+& + twins (TF-IDF, weight 0.5) & 0.64276 \\
+& + ELECTRA-base cross-encoder features (no twins) & 0.67710 \\
+& + cross-encoder + twins (0.4, gated) & 0.70389 \\
+\midrule
+\multirow{6}{*}{Improvements} & + hard-negative dense ranking fused (0.7) & 0.72001 \\
+& Candidates from hard-negative dense, top-200; 2 rankers & 0.74267 \\
+& Cross-encoder re-trained on new negatives (v3, v4) & 0.75224 \\
+& Regularised LambdaMART (7 leaves, 150 rounds, 5 seeds) & 0.76049 \\
+& Hubness-corrected twins ($\alpha=1$) & 0.76704 \\
+& + ELECTRA-large ranker, epoch 1 & 0.78910 \\
+& + ELECTRA-large epoch 2, both checkpoints & 0.79333 \\
+& + ELECTRA-large epoch 4 (three checkpoints) & 0.79705 \\
+& \textbf{+ twin weight rescaled to 0.5 / 2.5 (final)} & \textbf{0.79715} \\
+\bottomrule
+\end{tabular}
+\caption{Kaggle public leaderboard, Recall@10. BM25, dense retrieval and fine-tuning with learning-to-rank (listwise bi-encoder, listwise cross-encoder, LambdaMART) are all included.}
+\label{tab:main}
+\end{table}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lcc}
+\toprule
+Component (validation, 2{,}000 instances) & R@10 & Kaggle \\
+\midrule
+Weighted RRF, top of the fused list & 0.536 & -- \\
+Cross-encoder alone: ELECTRA-base stage 1 / 2\textsuperscript{b} / 3 / 4 & 0.633 / 0.640 / 0.649 / 0.662 & -- \\
+Cross-encoder alone: RoBERTa-base (2 epochs) / ELECTRA-large (epoch 1 / 2 / 3 / 4) & 0.648 / 0.706 / 0.714 / \textbf{0.717} / 0.709 & -- \\
+LambdaMART (default size) with ELECTRA-base v4 & 0.685 & -- \\
+LambdaMART (regularised, 5 seeds) with ELECTRA-base v4 & 0.703 & -- \\
+LambdaMART (regularised) with ELECTRA-large epoch 1 / 2 / 3 / 4 & 0.730 / \textbf{0.738} / 0.737 / 0.737 & -- \\
+\midrule
+Ensemble of 4 base rankers + dense (0.2) & 0.706 & 0.76704 \\
+\quad + ELECTRA-large ranker 0.5 / 0.7 & 0.723 / 0.726 & 0.78517 / 0.78910 \\
+\quad + ELECTRA-large ranker 0.7, no dense & 0.731 & 0.78759 \\
+\quad ELECTRA-large epoch 2 ranker 0.7 (replacing epoch 1) & 0.731 & 0.79051 \\
+\quad ELECTRA-large epoch 1 0.35 + epoch 2 0.35 & 0.732 & 0.79333 \\
+\quad ELECTRA-large epochs 1, 2, 4 (0.35 each) & \textbf{0.741} & 0.79705 \\
+\quad epochs 1, 2, 4 with epoch 4 at 0.2 / epochs 2, 4 only & 0.737 / 0.739 & 0.79625 / 0.79484 \\
+\quad epochs 1--4 (epoch 3 included, 0.35 each) & 0.740 & -- \\
+\midrule
+Twin search, split-review proxy\textsuperscript{a}: raw / hubness-corrected & 0.419 / 0.440 & -- \\
+Twin correction strength $\alpha$ = 0.3 / 0.5 / 0.7 / 1.0 / 1.5 / 2.0 & -- & .7634 / .7648 / .7658 / \textbf{.7670} / .7648 / .7541 \\
+Twin weight (final fusion): 0.4/2.0, 0.5/2.5, 0.4/3.0, 0.6/3.0; large rankers at 0.5 & -- & .79705 / \textbf{.79715} / .79705 / lower; .79353 \\
+\midrule
+\multicolumn{3}{l}{\emph{Negative results}} \\
+Down-weighting training products ($\times$0.9 / $\times$1.1 / strong penalty) & -- & 0.7517 / 0.7470 / 0.4802 \\
+BERT-based twin matching instead of TF-IDF & -- & 0.639 \\
+Cross-encoder trained to match reviews to reviews & 0.441\textsuperscript{a} & 0.702 \\
+\bottomrule
+\end{tabular}
+\caption{Validation R@10 (5-fold out-of-fold for LambdaMART) and Kaggle public R@10 of related submissions. Kaggle submissions in the ensemble rows include hubness-corrected twins. \textsuperscript{a}Proxy: two reviews of a training instance must retrieve the other three among 20{,}000 instances. \textsuperscript{b}Stages 1--2 on the earlier top-100 candidates, stages 3--4 and the other cross-encoders on the final top-200 candidates.}
+\label{tab:ablation}
+\end{table}
+
+\paragraph{What helped.}
+(1) \emph{Cross-encoders} were the strongest single component: LambdaMART with cross-encoder features gains 7--15 points over LambdaMART without them, and the larger backbone added another 3.5 points on validation and 3.0 on Kaggle (three checkpoints of one training run). (2) \emph{Matching the training negatives to the test-time candidates}: when the candidates came from the hard-negative dense model, re-mining the cross-encoder negatives with the same model raised its accuracy more than another epoch on the old negatives. (3) \emph{Twins}: they exploit the overlap between training and test products that no product-side model can see; on validation their effect is necessarily negative (answers are never training products), so their weight was tuned on Kaggle with few, coarse steps. (4) \emph{Regularising LambdaMART}: 2{,}000 training queries are too few for the default model size.
+
+\paragraph{Validation vs.\ leaderboard.}
+The ordering of configurations on validation agreed with Kaggle in most comparisons we made, except where training products matter: more dense epochs or more twin weight could look worse on validation and better on Kaggle. We therefore used validation for everything that does not involve training products and Kaggle only for the twin weight and correction strength.
+
+%=====================================================================
+\section{Case Study and Discussion}
+
+\paragraph{Success.} Five reviews of a \emph{``Making Memories Slice Spatula, Blue''} never say ``spatula'': \emph{``One of my favorite tools when lifting designs off the Silhouette cutting mat''}, \emph{``I use this with my Cricut \dots{} good angle for getting things off and sliding under the mats''}, \emph{``removing labels''}, \emph{``separate 3D printed objects from my build plate''}. BM25 does not retrieve it in the top 200 and the dense model ranks it 55th, but the cross-encoder, reading all five reviews against the product text, connects ``lifting designs off the mat'' with a thin spatula for paper crafts and the final ranking puts it first. Similarly a curtain panel set ranked 58th by BM25 and 79th by dense retrieval is ranked first because the cross-encoder combines several weak cues spread over different reviews (``branch design'', ``grommet top'', ``two panels'', ``block the sun'').
+
+\paragraph{Failure.} Reviews of an \emph{``Anpro Digital Instant Read Cooking Thermometer, Red''} describe generic properties (\emph{``works quickly and accurately''}, \emph{``defaults to C when turned off''}, \emph{``failed in 3 months''}) and no colour, brand or model. Dozens of catalog items are instant-read thermometers with folding probes; the system ranks another brand's thermometer first and the correct one 49th. The same pattern appears for an ice bucket (correct item 28th, a different ice bucket first) and a whipped-cream dispenser (13th). The reviews identify the product \emph{type} perfectly but carry no distinguishing attribute, so remaining errors are mostly confusions within a fine-grained category rather than category mistakes.
+
+\paragraph{Limitations.}
+(i) About 10\% of answers are outside the top-200 candidates, which caps the reranker. (ii) The cross-encoder sees at most 384 tokens, so long reviews are truncated; the distinguishing detail is sometimes in the cut part. (iii) Twin matching helps only when a near-duplicate training instance exists and can over-promote popular training products: before the hubness correction, the same training product was the top prediction of up to 12 test instances. (iv) The LambdaMART rankers are trained on only 2{,}000 queries, which limits how many features they can exploit.
+
+\paragraph{Rules.} We used only the provided files. Pretrained models are general-domain checkpoints (\texttt{bert-base-uncased}, \texttt{google/electra-base-discriminator}, \texttt{google/electra-large-discriminator}) not fine-tuned on Amazon data. No external LLM API was called. Test reviews were used only as unlabeled text (TF-IDF vocabulary), as allowed by the assignment.
+
+\end{document}
